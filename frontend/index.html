@@ -1,0 +1,328 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Dellivery NDR Rescue — Ops Console</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #111827;
+      --card: #1e293b;
+      --border: #334155;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 20px;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 16px;
+    }
+    h1 { margin: 0; font-size: 1.25rem; }
+    .controls { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    input, select, button {
+      background: var(--card);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 0.9rem;
+    }
+    button { cursor: pointer; font-weight: 600; }
+    button.primary { background: var(--accent); color: #0f172a; border: none; }
+    button.warn { background: var(--warn); color: #0f172a; border: none; }
+    button.ok { background: var(--ok); color: #0f172a; border: none; }
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+      gap: 10px;
+      margin-bottom: 16px;
+    }
+    .metric {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+    }
+    .metric .label { color: var(--muted); font-size: 0.78rem; }
+    .metric .val { font-size: 1.35rem; font-weight: 700; margin-top: 4px; }
+    .layout {
+      display: grid;
+      grid-template-columns: 340px 1fr;
+      gap: 14px;
+      min-height: 520px;
+    }
+    @media (max-width: 820px) { .layout { grid-template-columns: 1fr; } }
+    .panel {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .filters { display: flex; gap: 8px; flex-wrap: wrap; }
+    .conv-list { display: flex; flex-direction: column; gap: 8px; overflow-y: auto; max-height: 460px; }
+    .conv-item {
+      border: 1px solid var(--border);
+      background: var(--card);
+      border-radius: 8px;
+      padding: 10px;
+      cursor: pointer;
+    }
+    .conv-item.active { border-color: var(--accent); }
+    .badge {
+      display: inline-block;
+      font-size: 0.72rem;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: #0f172a;
+      border: 1px solid var(--border);
+      margin-left: 6px;
+    }
+    .badge.takeover { border-color: var(--warn); color: var(--warn); }
+    .badge.optout { border-color: var(--danger); color: var(--danger); }
+    .messages {
+      flex: 1;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding: 8px;
+      background: #0b1220;
+      border-radius: 8px;
+      min-height: 280px;
+      max-height: 360px;
+    }
+    .msg { padding: 8px 10px; border-radius: 8px; max-width: 85%; font-size: 0.9rem; }
+    .msg.agent { background: #1e293b; align-self: flex-start; }
+    .msg.customer { background: #0c4a6e; align-self: flex-end; }
+    .msg.human_agent { background: #14532d; align-self: flex-end; }
+    .msg.system { background: #312e81; align-self: center; font-size: 0.8rem; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; }
+    .row input { flex: 1; min-width: 180px; }
+    .muted { color: var(--muted); font-size: 0.82rem; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Dellivery NDR Rescue — Ops Console</h1>
+    <div class="controls">
+      <input id="apiBase" style="width:220px" />
+      <button class="primary" onclick="refreshAll()">Refresh</button>
+      <label class="muted"><input type="checkbox" id="autoPoll" checked /> Auto-poll (5s)</label>
+    </div>
+  </header>
+
+  <section class="metrics" id="metrics">
+    <div class="metric"><div class="label">Contacted</div><div class="val" id="m-contacted">0</div></div>
+    <div class="metric"><div class="label">Resolved</div><div class="val" id="m-resolved">0</div></div>
+    <div class="metric"><div class="label">Rescued %</div><div class="val" id="m-rescued">0%</div></div>
+    <div class="metric"><div class="label">Avg Time to Resolve</div><div class="val" id="m-ttr">0s</div></div>
+    <div class="metric"><div class="label">Takeovers</div><div class="val" id="m-takeovers">0</div></div>
+    <div class="metric"><div class="label">Pending Reminders</div><div class="val" id="m-reminders">0</div></div>
+  </section>
+
+  <div class="layout">
+    <aside class="panel">
+      <div class="filters">
+        <select id="reasonFilter" onchange="loadConversations()">
+          <option value="">All reasons</option>
+          <option value="CUSTOMER_NOT_REACHABLE">CUSTOMER_NOT_REACHABLE</option>
+          <option value="ADDRESS_ISSUE">ADDRESS_ISSUE</option>
+          <option value="COD_NOT_READY">COD_NOT_READY</option>
+        </select>
+        <label class="muted"><input type="checkbox" id="takeoverOnly" onchange="loadConversations()" /> Takeover only</label>
+      </div>
+      <div class="conv-list" id="convList"></div>
+    </aside>
+
+    <main class="panel">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+        <div>
+          <strong id="activeTitle">Select a conversation</strong>
+          <div class="muted" id="activeMeta"></div>
+        </div>
+        <div class="row">
+          <button class="warn" onclick="takeover()">Take Over</button>
+          <button class="ok" onclick="release()">Release to Bot</button>
+          <button onclick="scheduleReminder()">+ Reminder (4h)</button>
+        </div>
+      </div>
+
+      <div class="messages" id="messages"></div>
+
+      <div class="row">
+        <input id="replyInput" placeholder="Send manual ops reply (PII masked automatically)..." />
+        <button class="primary" onclick="sendReply()">Send Reply</button>
+      </div>
+    </main>
+  </div>
+
+  <script>
+    const DEFAULT_API_BASE =
+      window.location.origin && window.location.origin !== "null"
+        ? window.location.origin
+        : "http://127.0.0.1:8000";
+
+    const apiBaseInput = document.getElementById("apiBase");
+    apiBaseInput.value = DEFAULT_API_BASE;
+
+    let conversations = [];
+    let selectedId = null;
+
+    const base = () => (apiBaseInput.value || DEFAULT_API_BASE).replace(/\/+$/, "");
+
+    async function refreshAll() {
+      await Promise.all([loadMetrics(), loadConversations()]);
+    }
+
+    async function loadMetrics() {
+      const res = await fetch(`${base()}/api/ops/metrics`);
+      if (!res.ok) return;
+      const m = await res.json();
+      document.getElementById("m-contacted").textContent = m.contacted;
+      document.getElementById("m-resolved").textContent = m.resolved;
+      document.getElementById("m-rescued").textContent = `${m.rescued_pct}%`;
+      document.getElementById("m-ttr").textContent = `${m.avg_time_to_resolve_sec}s`;
+      document.getElementById("m-takeovers").textContent = m.takeover_count;
+      document.getElementById("m-reminders").textContent = m.pending_reminders;
+    }
+
+    async function loadConversations() {
+      const reason = document.getElementById("reasonFilter").value;
+      const takeoverOnly = document.getElementById("takeoverOnly").checked;
+      const params = new URLSearchParams();
+      if (reason) params.set("reason_code", reason);
+      if (takeoverOnly) params.set("takeover_only", "true");
+
+      const res = await fetch(`${base()}/api/ops/conversations?${params.toString()}`);
+      if (!res.ok) return;
+      const data = await res.json();
+      conversations = data.conversations || [];
+      renderList();
+
+      if (selectedId) {
+        const current = conversations.find(c => c.conversation_id === selectedId);
+        if (current) renderConversation(current);
+      } else if (conversations.length > 0) {
+        selectConv(conversations[0].conversation_id);
+      }
+    }
+
+    function renderList() {
+      const el = document.getElementById("convList");
+      if (!conversations.length) {
+        el.innerHTML = `<div class="muted">No conversations match the current filter.</div>`;
+        return;
+      }
+      el.innerHTML = conversations.map(c => `
+        <div class="conv-item ${c.conversation_id === selectedId ? "active" : ""}" onclick="selectConv('${c.conversation_id}')">
+          <div>
+            <strong>${c.awb}</strong>
+            ${c.human_takeover ? `<span class="badge takeover">TAKEOVER</span>` : ""}
+            ${c.opted_out ? `<span class="badge optout">OPTED OUT</span>` : ""}
+          </div>
+          <div class="muted">${c.reason_code} · ${c.status} · ${c.language}</div>
+        </div>
+      `).join("");
+    }
+
+    function selectConv(id) {
+      selectedId = id;
+      renderList();
+      const conv = conversations.find(c => c.conversation_id === id);
+      if (conv) renderConversation(conv);
+    }
+
+    function renderConversation(conv) {
+      document.getElementById("activeTitle").textContent = `AWB ${conv.awb}`;
+      document.getElementById("activeMeta").textContent =
+        `ID: ${conv.conversation_id} · Reason: ${conv.reason_code} · Status: ${conv.status}` +
+        (conv.takeover_by ? ` · Owner: ${conv.takeover_by}` : "");
+
+      const box = document.getElementById("messages");
+      box.innerHTML = (conv.messages || []).map(m => `
+        <div class="msg ${m.role}">
+          <div>${escapeHtml(m.text)}</div>
+          <div class="muted">${m.role}${m.operator ? ` (${m.operator})` : ""}</div>
+        </div>
+      `).join("");
+      box.scrollTop = box.scrollHeight;
+    }
+
+    async function takeover() {
+      if (!selectedId) return;
+      await fetch(`${base()}/api/ops/conversations/${selectedId}/takeover`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ operator: "ops_lead", note: "Manual takeover from console" })
+      });
+      await refreshAll();
+    }
+
+    async function release() {
+      if (!selectedId) return;
+      await fetch(`${base()}/api/ops/conversations/${selectedId}/release`, { method: "POST" });
+      await refreshAll();
+    }
+
+    async function sendReply() {
+      const input = document.getElementById("replyInput");
+      const text = input.value.trim();
+      if (!selectedId || !text) return;
+      const res = await fetch(`${base()}/api/ops/conversations/${selectedId}/reply`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ operator: "ops_lead", text })
+      });
+      if (res.ok) {
+        input.value = "";
+        await refreshAll();
+      } else {
+        const err = await res.json().catch(() => ({}));
+        alert(err.detail || "Failed to send reply");
+      }
+    }
+
+    async function scheduleReminder() {
+      const conv = conversations.find(c => c.conversation_id === selectedId);
+      if (!conv) return;
+      const res = await fetch(`${base()}/api/reminders`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ awb: conv.awb, conversation_id: conv.conversation_id, channel: "whatsapp" })
+      });
+      if (res.ok) {
+        await loadMetrics();
+        alert(`Reminder scheduled for ${conv.awb}`);
+      }
+    }
+
+    function escapeHtml(s) {
+      return String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+    }
+
+    refreshAll();
+    setInterval(() => {
+      if (document.getElementById("autoPoll").checked) refreshAll();
+    }, 5000);
+  </script>
+</body>
+</html>

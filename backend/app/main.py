@@ -12,12 +12,17 @@ from pydantic import BaseModel
 from app.orchestrator import build_opener, handle_customer_turn
 from app.safety import mask_pii
 from app.tms_client import RateLimiter, TMSClient
+from pathlib import Path
+from fastapi.staticfiles import StaticFiles
 
 load_dotenv()
 
 IST = ZoneInfo("Asia/Kolkata")
 TMS_BASE_URL = os.getenv("TMS_BASE_URL", "https://d2fx6o52qv8n2b.cloudfront.net").rstrip("/")
 ENABLE_EVAL = os.getenv("ENABLE_EVAL_ENDPOINTS", "false").lower() == "true"
+
+
+
 
 app = FastAPI(title="Dellivery NDR Rescue API")
 
@@ -406,6 +411,10 @@ async def list_reminders(
         items = [r for r in items if r["awb"] == awb]
     return {"reminders": items, "count": len(items)}
 
+FRONTEND_SRC_DIR = Path(__file__).resolve().parents[2] / "frontend" / "src"
+
+if FRONTEND_SRC_DIR.is_dir():
+    app.mount("/ops", StaticFiles(directory=FRONTEND_SRC_DIR, html=True), name="ops_console")
 
 @app.post("/api/reminders/dispatch-due")
 async def dispatch_due_reminders() -> dict[str, Any]:
