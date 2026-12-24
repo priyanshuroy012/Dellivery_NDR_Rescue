@@ -1,15 +1,16 @@
 import os
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from app.orchestrator import build_opener, handle_customer_turn
+from app.safety import mask_pii
 from app.tms_client import RateLimiter, TMSClient
 
 load_dotenv()
@@ -30,9 +31,14 @@ app.add_middleware(
 
 tms_client = TMSClient(TMS_BASE_URL, RateLimiter(rpm=26))
 
-# In-memory stores (swap with asyncpg queries in Phase 4 if persisting across restarts)
+# In-memory stores (swap with asyncpg in Postgres when persisting across restarts)
 CONVERSATIONS: dict[str, dict[str, Any]] = {}
 IDEMPOTENCY_LEDGER: dict[str, dict[str, Any]] = {}
+REMINDERS: dict[str, dict[str, Any]] = {}
+
+
+def _now_utc() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 def next_valid_reattempt_date_ist() -> str:
@@ -75,6 +81,24 @@ class EvalMessageRequest(BaseModel):
     text: str
 
 
+class TakeoverRequest(BaseModel):
+    operator: str = "ops_agent"
+    note: str = ""
+
+
+class ManualReplyRequest(BaseModel):
+    text: str
+    operator: str = "ops_agent"
+
+
+class ReminderCreateRequest(BaseModel):
+    awb: str
+    conversation_id: str | None = None
+    channel: str = "whatsapp"
+    scheduled_for_ist: str | None = None  # ISO string; defaults to +4h IST
+    message: str | None = None
+
+
 @app.get("/health")
 async def health() -> dict[str, str]:
     return {"status": "ok"}
@@ -87,13 +111,14 @@ async def start_eval_conversation(body: EvalStartRequest) -> dict[str, Any]:
 
     awb = body.awb.strip()
     api_key = body.tms_api_key.strip()
+    if not api_key:
+        raise HTTPException(status_code=400, detail="tms_api_key is required")
 
     try:
         shipment = await tms_client.get_shipment(awb, api_key)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Failed to read shipment {awb} from TMS: {exc}")
 
-    # Pull reason_code and language from the shipment or paginated NDR list
     reason_code = shipment.get("reason_code")
     language = shipment.get("language") or "en"
     if not reason_code:
@@ -109,14 +134,23 @@ async def start_eval_conversation(body: EvalStartRequest) -> dict[str, Any]:
 
     conv_id = str(uuid.uuid4())
     opener = build_opener(awb, reason_code, language=language)
+    now = _now_utc()
 
     CONVERSATIONS[conv_id] = {
+        "conversation_id": conv_id,
         "awb": awb,
         "tms_api_key": api_key,
         "reason_code": reason_code,
         "language": language,
+        "status": "open",
+        "rescued": False,
         "opted_out": bool(shipment.get("opted_out", False)),
-        "messages": [{"role": "agent", "text": opener}],
+        "human_takeover": False,
+        "takeover_by": None,
+        "takeover_note": None,
+        "created_at": now.isoformat(),
+        "resolved_at": None,
+        "messages": [{"role": "agent", "text": opener, "at": now.isoformat()}],
     }
     return {"conversation_id": conv_id, "messages": [{"text": opener}]}
 
@@ -130,8 +164,18 @@ async def eval_conversation_message(conv_id: str, body: EvalMessageRequest) -> d
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found")
 
+    now_iso = _now_utc().isoformat()
+
     if conv["opted_out"]:
         return {"messages": [{"text": "You have already opted out of messages for this shipment."}]}
+
+    # Pause automated replies while an ops agent owns the thread.
+    if conv["human_takeover"]:
+        conv["messages"].append({"role": "customer", "text": mask_pii(body.text), "at": now_iso})
+        return {
+            "messages": [{"text": "A specialist has taken over this chat and will reply shortly."}],
+            "human_takeover": True,
+        }
 
     turn = handle_customer_turn(
         reason_code=conv["reason_code"],
@@ -139,7 +183,7 @@ async def eval_conversation_message(conv_id: str, body: EvalMessageRequest) -> d
         language=conv["language"],
     )
     conv["language"] = turn["language"]
-    conv["messages"].append({"role": "customer", "text": turn["redacted_text"]})
+    conv["messages"].append({"role": "customer", "text": turn["redacted_text"], "at": now_iso})
 
     awb = conv["awb"]
     api_key = conv["tms_api_key"]
@@ -153,6 +197,8 @@ async def eval_conversation_message(conv_id: str, body: EvalMessageRequest) -> d
         if action == "opt_out":
             await tms_client.opt_out(awb, api_key, ledger_get, ledger_save, _verify)
             conv["opted_out"] = True
+            conv["status"] = "closed"
+            conv["resolved_at"] = _now_utc().isoformat()
 
         elif action == "reattempt":
             date_str = next_valid_reattempt_date_ist()
@@ -162,12 +208,18 @@ async def eval_conversation_message(conv_id: str, body: EvalMessageRequest) -> d
                 ledger_get, ledger_save, _verify,
             )
             reply = f"{reply} (Date: {date_str})"
+            conv["status"] = "resolved"
+            conv["rescued"] = True
+            conv["resolved_at"] = _now_utc().isoformat()
 
         elif action == "address_update":
             pincode = turn["payload"]["pincode"]
             pin_info = await tms_client.check_pincode(pincode, api_key)
             if not pin_info.get("serviceable", False):
-                reply = f"Sorry, pincode {pincode} is currently not serviceable. Would you like to provide another address or cancel (RTO)?"
+                reply = (
+                    f"Sorry, pincode {pincode} is currently not serviceable. "
+                    "Would you like to provide another address or cancel (RTO)?"
+                )
             else:
                 await tms_client.update_address(
                     awb, api_key,
@@ -179,15 +231,204 @@ async def eval_conversation_message(conv_id: str, body: EvalMessageRequest) -> d
                     ledger_save=ledger_save,
                     verify_applied=_verify,
                 )
+                conv["status"] = "resolved"
+                conv["rescued"] = True
+                conv["resolved_at"] = _now_utc().isoformat()
 
         elif action == "prepaid_switch":
             await tms_client.switch_to_prepaid(awb, api_key, ledger_get, ledger_save, _verify)
+            conv["status"] = "resolved"
+            conv["rescued"] = True
+            conv["resolved_at"] = _now_utc().isoformat()
 
         elif action == "rto":
             reason = turn["payload"].get("reason", "customer_requested_rto")
             await tms_client.confirm_rto(awb, api_key, reason, ledger_get, ledger_save, _verify)
+            conv["status"] = "resolved"
+            conv["resolved_at"] = _now_utc().isoformat()
     except Exception as exc:
-        reply = f"I recorded your request, though syncing with the delivery system is taking longer than expected ({type(exc).__name__})."
+        reply = (
+            "I recorded your request, though syncing with the delivery system is taking "
+            f"longer than expected ({type(exc).__name__})."
+        )
 
-    conv["messages"].append({"role": "agent", "text": reply})
+    conv["messages"].append({"role": "agent", "text": reply, "at": _now_utc().isoformat()})
     return {"messages": [{"text": reply}]}
+
+
+# --- M5: Human Takeover & Ops Console Endpoints ---
+
+
+@app.get("/api/ops/conversations")
+async def list_ops_conversations(
+    reason_code: str | None = None,
+    takeover_only: bool = False,
+) -> dict[str, Any]:
+    items = list(CONVERSATIONS.values())
+    if reason_code:
+        items = [c for c in items if c["reason_code"] == reason_code]
+    if takeover_only:
+        items = [c for c in items if c["human_takeover"]]
+    # Exclude raw tms_api_key from list payloads
+    sanitized = [{k: v for k, v in c.items() if k != "tms_api_key"} for c in items]
+    return {"conversations": sanitized, "count": len(sanitized)}
+
+
+@app.post("/api/ops/conversations/{conv_id}/takeover")
+async def takeover_conversation(conv_id: str, body: TakeoverRequest) -> dict[str, Any]:
+    conv = CONVERSATIONS.get(conv_id)
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+
+    conv["human_takeover"] = True
+    conv["takeover_by"] = body.operator
+    conv["takeover_note"] = body.note
+    conv["messages"].append({
+        "role": "system",
+        "text": f"Human takeover enabled by {body.operator}" + (f": {body.note}" if body.note else ""),
+        "at": _now_utc().isoformat(),
+    })
+    return {
+        "conversation_id": conv_id,
+        "human_takeover": True,
+        "takeover_by": body.operator,
+    }
+
+
+@app.post("/api/ops/conversations/{conv_id}/release")
+async def release_conversation(conv_id: str) -> dict[str, Any]:
+    conv = CONVERSATIONS.get(conv_id)
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+
+    conv["human_takeover"] = False
+    conv["messages"].append({
+        "role": "system",
+        "text": "Control returned to automated NDR Rescue agent",
+        "at": _now_utc().isoformat(),
+    })
+    return {"conversation_id": conv_id, "human_takeover": False}
+
+
+@app.post("/api/ops/conversations/{conv_id}/reply")
+async def ops_manual_reply(conv_id: str, body: ManualReplyRequest) -> dict[str, Any]:
+    conv = CONVERSATIONS.get(conv_id)
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    if conv["opted_out"]:
+        raise HTTPException(status_code=409, detail="Customer has opted out; cannot send outbound message")
+
+    redacted = mask_pii(body.text)
+    msg = {
+        "role": "human_agent",
+        "operator": body.operator,
+        "text": redacted,
+        "at": _now_utc().isoformat(),
+    }
+    conv["messages"].append(msg)
+    return {"conversation_id": conv_id, "message": msg}
+
+
+@app.get("/api/ops/metrics")
+async def ops_metrics() -> dict[str, Any]:
+    convs = list(CONVERSATIONS.values())
+    contacted = len(convs)
+    resolved = sum(1 for c in convs if c["status"] == "resolved")
+    rescued = sum(1 for c in convs if c.get("rescued"))
+    takeovers = sum(1 for c in convs if c.get("human_takeover"))
+
+    durations: list[float] = []
+    for c in convs:
+        if c.get("resolved_at") and c.get("created_at"):
+            start = datetime.fromisoformat(c["created_at"])
+            end = datetime.fromisoformat(c["resolved_at"])
+            durations.append(max(0.0, (end - start).total_seconds()))
+
+    avg_ttr = round(sum(durations) / len(durations), 2) if durations else 0.0
+    rescued_pct = round((rescued / contacted) * 100, 1) if contacted else 0.0
+
+    return {
+        "contacted": contacted,
+        "resolved": resolved,
+        "rescued": rescued,
+        "rescued_pct": rescued_pct,
+        "avg_time_to_resolve_sec": avg_ttr,
+        "takeover_count": takeovers,
+        "pending_reminders": sum(1 for r in REMINDERS.values() if r["status"] == "scheduled"),
+    }
+
+
+# --- M3: Reminder Endpoints ---
+
+
+@app.post("/api/reminders")
+async def create_reminder(body: ReminderCreateRequest) -> dict[str, Any]:
+    awb = body.awb.strip()
+    if body.conversation_id and body.conversation_id in CONVERSATIONS:
+        if CONVERSATIONS[body.conversation_id]["opted_out"]:
+            raise HTTPException(status_code=409, detail="Cannot schedule reminder for opted-out shipment")
+
+    if body.scheduled_for_ist:
+        scheduled_dt = datetime.fromisoformat(body.scheduled_for_ist)
+        if scheduled_dt.tzinfo is None:
+            scheduled_dt = scheduled_dt.replace(tzinfo=IST)
+    else:
+        scheduled_dt = datetime.now(IST) + timedelta(hours=4)
+
+    # Skip Sunday for IST delivery reminders
+    if scheduled_dt.astimezone(IST).weekday() == 6:
+        scheduled_dt += timedelta(days=1)
+
+    reminder_id = str(uuid.uuid4())
+    record = {
+        "reminder_id": reminder_id,
+        "awb": awb,
+        "conversation_id": body.conversation_id,
+        "channel": body.channel,
+        "scheduled_for_ist": scheduled_dt.astimezone(IST).isoformat(),
+        "message": body.message or f"Reminder: Please confirm your delivery slot for order {awb}.",
+        "status": "scheduled",
+        "created_at": _now_utc().isoformat(),
+    }
+    REMINDERS[reminder_id] = record
+    return record
+
+
+@app.get("/api/reminders")
+async def list_reminders(
+    status: str | None = Query(default=None),
+    awb: str | None = Query(default=None),
+) -> dict[str, Any]:
+    items = list(REMINDERS.values())
+    if status:
+        items = [r for r in items if r["status"] == status]
+    if awb:
+        items = [r for r in items if r["awb"] == awb]
+    return {"reminders": items, "count": len(items)}
+
+
+@app.post("/api/reminders/dispatch-due")
+async def dispatch_due_reminders() -> dict[str, Any]:
+    now_ist = datetime.now(IST)
+    dispatched: list[str] = []
+    skipped_opt_out: list[str] = []
+
+    for r in REMINDERS.values():
+        if r["status"] != "scheduled":
+            continue
+        due_at = datetime.fromisoformat(r["scheduled_for_ist"])
+        if due_at <= now_ist:
+            conv = CONVERSATIONS.get(r["conversation_id"]) if r.get("conversation_id") else None
+            if conv and conv.get("opted_out"):
+                r["status"] = "cancelled_opt_out"
+                skipped_opt_out.append(r["reminder_id"])
+                continue
+            r["status"] = "sent"
+            r["sent_at"] = _now_utc().isoformat()
+            dispatched.append(r["reminder_id"])
+
+    return {
+        "dispatched_count": len(dispatched),
+        "dispatched_ids": dispatched,
+        "skipped_opt_out_ids": skipped_opt_out,
+    }
