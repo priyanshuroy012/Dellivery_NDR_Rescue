@@ -14,6 +14,7 @@ from app.safety import mask_pii
 from app.tms_client import RateLimiter, TMSClient
 from pathlib import Path
 from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse
 
 load_dotenv()
 
@@ -411,11 +412,22 @@ async def list_reminders(
         items = [r for r in items if r["awb"] == awb]
     return {"reminders": items, "count": len(items)}
 
-FRONTEND_SRC_DIR = Path(__file__).resolve().parents[2] / "frontend" 
 
-if FRONTEND_SRC_DIR.is_dir():
-    app.mount("/ops", StaticFiles(directory=FRONTEND_SRC_DIR, html=True), name="ops_console")
 
+FRONTEND_DIR = Path(__file__).resolve().parents[2] / "frontend"
+
+@app.get("/ops")
+@app.get("/ops/")
+def ops_index() -> FileResponse:
+    index_file = FRONTEND_DIR / "index.html"
+    if not index_file.is_file():
+        raise HTTPException(status_code=404, detail="Ops console index.html not found")
+    return FileResponse(index_file)
+
+# ... all /api/* routes above ...
+
+if FRONTEND_DIR.is_dir():
+    app.mount("/ops", StaticFiles(directory=FRONTEND_DIR, html=True), name="ops_console")
 @app.post("/api/reminders/dispatch-due")
 async def dispatch_due_reminders() -> dict[str, Any]:
     now_ist = datetime.now(IST)
