@@ -1,10 +1,12 @@
 import re
 from typing import Any
+
 from app.safety import enforce_safe_reply, is_opt_out, mask_pii
 
 ALLOWED_ACTIONS = {"none", "reattempt", "address_update", "prepaid_switch", "rto", "opt_out"}
 
 PINCODE_RE = re.compile(r"\b(\d{6})\b")
+SLOT_WORDS = ("morning", "afternoon", "evening")
 
 
 def detect_language(text: str, default: str = "en") -> str:
@@ -23,20 +25,41 @@ def build_opener(awb: str, reason_code: str, language: str = "en") -> str:
     lang = language or "en"
     if lang in ("hi", "hinglish"):
         if reason_code == "ADDRESS_ISSUE":
-            return f"Namaste! Aapka order {awb} deliver nahi ho paya kyunki address clear nahi tha. Kripya apna sahi address aur 6-digit pincode bhej dein."
+            return (
+                f"Namaste! Aapka order {awb} deliver nahi ho paya kyunki address clear nahi tha. "
+                "Kripya apna sahi address aur 6-digit pincode bhej dein."
+            )
         if reason_code == "NOT_ORDERED":
-            return f"Namaste! Aapka order {awb} delivery ke liye aaya tha, par report mein 'not ordered' hai. Kya aapne yeh order place kiya tha? (Haan / Nahi)"
+            return (
+                f"Namaste! Aapka order {awb} delivery ke liye aaya tha, par report mein 'not ordered' hai. "
+                "Kya aapne yeh order place kiya tha? (Haan / Nahi)"
+            )
         if reason_code == "REFUSED":
-            return f"Namaste! Aapka order {awb} refuse mark hua hai. Kya aap ise dubara deliver karwana chahte hain ya cancel (RTO) kar dein?"
-        return f"Namaste! Aapka order {awb} deliver nahi ho paya kyunki phone unreachable tha. Delivery ke liye kaunsa din aur slot (morning/afternoon/evening) theek rahega?"
+            return (
+                f"Namaste! Aapka order {awb} refuse mark hua hai. "
+                "Kya aap ise dubara deliver karwana chahte hain ya cancel (RTO) kar dein?"
+            )
+        return (
+            f"Namaste! Aapka order {awb} deliver nahi ho paya kyunki phone unreachable tha. "
+            "Delivery ke liye kaunsa din aur slot (morning/afternoon/evening) theek rahega?"
+        )
 
     if reason_code == "ADDRESS_ISSUE":
-        return f"Hi! We couldn't deliver order {awb} due to an address issue. Please share your updated address, landmark, and 6-digit pincode."
+        return (
+            f"Hi! We couldn't deliver order {awb} due to an address issue. "
+            "Please share your updated address, landmark, and 6-digit pincode."
+        )
     if reason_code == "NOT_ORDERED":
         return f"Hi! Delivery for order {awb} was marked 'not ordered'. Did you place this order? Reply Yes or No."
     if reason_code == "REFUSED":
-        return f"Hi! Order {awb} was marked as refused. Would you like to reschedule delivery or confirm cancellation (RTO)?"
-    return f"Hi! We couldn't reach you for order {awb}. Which day and slot (morning, afternoon, or evening) works best for a re-attempt?"
+        return (
+            f"Hi! Order {awb} was marked as refused. "
+            "Would you like to reschedule delivery or confirm cancellation (RTO)?"
+        )
+    return (
+        f"Hi! We couldn't reach you for order {awb}. "
+        "Which day and slot (morning, afternoon, or evening) works best for a re-attempt?"
+    )
 
 
 def handle_customer_turn(
@@ -71,12 +94,18 @@ def handle_customer_turn(
         if pin_match:
             action = "address_update"
             payload = {"raw_address": redacted, "pincode": pin_match.group(1)}
-            reply = f"Got it — I'll check serviceability for pincode {pin_match.group(1)} and update your delivery address."
+            reply = (
+                f"Got it — I'll check serviceability for pincode {pin_match.group(1)} "
+                "and update your delivery address."
+            )
         else:
-            reply = "Please include your 6-digit pincode along with your updated address so we can verify serviceability."
+            reply = (
+                "Please include your 6-digit pincode along with your updated address "
+                "so we can verify serviceability."
+            )
 
     elif reason_code == "CUSTOMER_NOT_REACHABLE":
-        for slot in ("morning", "afternoon", "evening"):
+        for slot in SLOT_WORDS:
             if slot in lower:
                 action = "reattempt"
                 payload = {"slot": slot}
@@ -100,11 +129,20 @@ def handle_customer_turn(
             action = "prepaid_switch"
             payload = {"mode": "prepaid"}
             reply = "Sure — I've recorded your request to switch this order to prepaid."
-        elif any(w in lower for w in ("reschedule", "try again", "morning", "afternoon", "evening")):
-            slot = next((s for s in ("morning", "afternoon", "evening") if s in lower), "morning")
+        elif any(w in lower for w in ("reschedule", "try again", *SLOT_WORDS)):
+            slot = next((s for s in SLOT_WORDS if s in lower), "morning")
             action = "reattempt"
             payload = {"slot": slot}
             reply = f"Got it — I'll reschedule your delivery for the {slot} slot."
+
+    # 3. Fallback for dirty/non-enum TMS reason codes when an explicit slot is given.
+    if action == "none" and reason_code not in {"ADDRESS_ISSUE", "NOT_ORDERED", "REFUSED"}:
+        for slot in SLOT_WORDS:
+            if slot in lower:
+                action = "reattempt"
+                payload = {"slot": slot}
+                reply = f"Great! I'll schedule a delivery re-attempt for the {slot} slot."
+                break
 
     assert action in ALLOWED_ACTIONS, f"Disallowed action: {action}"
     return {
