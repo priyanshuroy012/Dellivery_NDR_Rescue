@@ -1,29 +1,26 @@
 import os
 import uuid
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from app.orchestrator import build_opener, handle_customer_turn
 from app.safety import mask_pii
 from app.tms_client import RateLimiter, TMSClient
-from pathlib import Path
-from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
 
 load_dotenv()
 
 IST = ZoneInfo("Asia/Kolkata")
 TMS_BASE_URL = os.getenv("TMS_BASE_URL", "https://d2fx6o52qv8n2b.cloudfront.net").rstrip("/")
-ENABLE_EVAL = os.getenv("ENABLE_EVAL_ENDPOINTS", "false").lower() == "true"
-
-
-
+ENABLE_EVAL = os.getenv("ENABLE_EVAL_ENDPOINTS", "false").strip().lower() in {"1", "true", "yes", "on"}
 
 app = FastAPI(title="Dellivery NDR Rescue API")
 
@@ -101,7 +98,7 @@ class ReminderCreateRequest(BaseModel):
     awb: str
     conversation_id: str | None = None
     channel: str = "whatsapp"
-    scheduled_for_ist: str | None = None  # ISO string; defaults to +4h IST
+    scheduled_for_ist: str | None = None
     message: str | None = None
 
 
@@ -175,7 +172,6 @@ async def eval_conversation_message(conv_id: str, body: EvalMessageRequest) -> d
     if conv["opted_out"]:
         return {"messages": [{"text": "You have already opted out of messages for this shipment."}]}
 
-    # Pause automated replies while an ops agent owns the thread.
     if conv["human_takeover"]:
         conv["messages"].append({"role": "customer", "text": mask_pii(body.text), "at": now_iso})
         return {
@@ -210,8 +206,14 @@ async def eval_conversation_message(conv_id: str, body: EvalMessageRequest) -> d
             date_str = next_valid_reattempt_date_ist()
             slot = turn["payload"].get("slot", "morning")
             await tms_client.schedule_reattempt(
-                awb, api_key, date_str, slot, "Scheduled via NDR Rescue agent",
-                ledger_get, ledger_save, _verify,
+                awb,
+                api_key,
+                date_str,
+                slot,
+                "Scheduled via NDR Rescue agent",
+                ledger_get,
+                ledger_save,
+                _verify,
             )
             reply = f"{reply} (Date: {date_str})"
             conv["status"] = "resolved"
@@ -228,7 +230,8 @@ async def eval_conversation_message(conv_id: str, body: EvalMessageRequest) -> d
                 )
             else:
                 await tms_client.update_address(
-                    awb, api_key,
+                    awb,
+                    api_key,
                     line1=turn["payload"]["raw_address"],
                     landmark="",
                     city="",
@@ -275,7 +278,6 @@ async def list_ops_conversations(
         items = [c for c in items if c["reason_code"] == reason_code]
     if takeover_only:
         items = [c for c in items if c["human_takeover"]]
-    # Exclude raw tms_api_key from list payloads
     sanitized = [{k: v for k, v in c.items() if k != "tms_api_key"} for c in items]
     return {"conversations": sanitized, "count": len(sanitized)}
 
@@ -381,7 +383,6 @@ async def create_reminder(body: ReminderCreateRequest) -> dict[str, Any]:
     else:
         scheduled_dt = datetime.now(IST) + timedelta(hours=4)
 
-    # Skip Sunday for IST delivery reminders
     if scheduled_dt.astimezone(IST).weekday() == 6:
         scheduled_dt += timedelta(days=1)
 
@@ -413,21 +414,6 @@ async def list_reminders(
     return {"reminders": items, "count": len(items)}
 
 
-
-FRONTEND_DIR = Path(__file__).resolve().parents[2] / "frontend"
-
-@app.get("/ops")
-@app.get("/ops/")
-def ops_index() -> FileResponse:
-    index_file = FRONTEND_DIR / "index.html"
-    if not index_file.is_file():
-        raise HTTPException(status_code=404, detail="Ops console index.html not found")
-    return FileResponse(index_file)
-
-# ... all /api/* routes above ...
-
-if FRONTEND_DIR.is_dir():
-    app.mount("/ops", StaticFiles(directory=FRONTEND_DIR, html=True), name="ops_console")
 @app.post("/api/reminders/dispatch-due")
 async def dispatch_due_reminders() -> dict[str, Any]:
     now_ist = datetime.now(IST)
@@ -453,3 +439,20 @@ async def dispatch_due_reminders() -> dict[str, Any]:
         "dispatched_ids": dispatched,
         "skipped_opt_out_ids": skipped_opt_out,
     }
+
+
+# --- Ops Console Routes & Static Mount (ALWAYS LAST) ---
+FRONTEND_DIR = Path(__file__).resolve().parents[2] / "frontend"
+
+
+@app.get("/ops")
+@app.get("/ops/")
+def ops_index() -> FileResponse:
+    index_file = FRONTEND_DIR / "index.html"
+    if not index_file.is_file():
+        raise HTTPException(status_code=404, detail="Ops console index.html not found")
+    return FileResponse(index_file)
+
+
+if FRONTEND_DIR.is_dir():
+    app.mount("/ops", StaticFiles(directory=FRONTEND_DIR, html=True), name="ops_console")
