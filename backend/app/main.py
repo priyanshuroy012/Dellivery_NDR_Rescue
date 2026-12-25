@@ -411,7 +411,7 @@ async def list_reminders(
         items = [r for r in items if r["awb"] == awb]
     return {"reminders": items, "count": len(items)}
 
-FRONTEND_SRC_DIR = Path(__file__).resolve().parents[2] / "frontend" / "src"
+FRONTEND_SRC_DIR = Path(__file__).resolve().parents[2] / "frontend" 
 
 if FRONTEND_SRC_DIR.is_dir():
     app.mount("/ops", StaticFiles(directory=FRONTEND_SRC_DIR, html=True), name="ops_console")
