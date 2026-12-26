@@ -1,65 +1,132 @@
+import json
+import os
 import re
+from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 from app.safety import enforce_safe_reply, is_opt_out, mask_pii
 
 ALLOWED_ACTIONS = {"none", "reattempt", "address_update", "prepaid_switch", "rto", "opt_out"}
-
 PINCODE_RE = re.compile(r"\b(\d{6})\b")
-SLOT_WORDS = ("morning", "afternoon", "evening")
+DEFAULT_RULES_PATH = Path(__file__).with_name("ndr_rules.json")
+
+
+@lru_cache(maxsize=1)
+def load_rules() -> dict[str, Any]:
+    path = Path(os.getenv("NDR_RULES_PATH", str(DEFAULT_RULES_PATH)))
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def normalize_reason_code(reason_code: str | None) -> str:
+    rules = load_rules()
+    canonical = set(rules["canonical_reasons"])
+    raw = (reason_code or "").strip().upper()
+    if raw in canonical:
+        return raw
+    for target, aliases in rules["reason_aliases"].items():
+        if any(alias in raw for alias in aliases):
+            return target
+    return "CUSTOMER_NOT_REACHABLE"
 
 
 def detect_language(text: str, default: str = "en") -> str:
-    lower = text.lower()
     if any("\u0900" <= ch <= "\u097f" for ch in text):
         return "hi"
     if any("\u0b80" <= ch <= "\u0bff" for ch in text):
         return "ta"
-    hinglish_markers = ("nahi", "kal", "aaj", "mera", "bhai", "bhej", "karo", "haan", "theek")
-    if any(word in lower.split() for word in hinglish_markers):
+    tokens = set(text.lower().split())
+    if tokens.intersection(load_rules()["hinglish_markers"]):
         return "hinglish"
     return default
 
 
 def build_opener(awb: str, reason_code: str, language: str = "en") -> str:
-    lang = language or "en"
-    if lang in ("hi", "hinglish"):
-        if reason_code == "ADDRESS_ISSUE":
-            return (
-                f"Namaste! Aapka order {awb} deliver nahi ho paya kyunki address clear nahi tha. "
-                "Kripya apna sahi address aur 6-digit pincode bhej dein."
-            )
-        if reason_code == "NOT_ORDERED":
-            return (
-                f"Namaste! Aapka order {awb} delivery ke liye aaya tha, par report mein 'not ordered' hai. "
-                "Kya aapne yeh order place kiya tha? (Haan / Nahi)"
-            )
-        if reason_code == "REFUSED":
-            return (
-                f"Namaste! Aapka order {awb} refuse mark hua hai. "
-                "Kya aap ise dubara deliver karwana chahte hain ya cancel (RTO) kar dein?"
-            )
-        return (
-            f"Namaste! Aapka order {awb} deliver nahi ho paya kyunki phone unreachable tha. "
-            "Delivery ke liye kaunsa din aur slot (morning/afternoon/evening) theek rahega?"
-        )
+    rules = load_rules()
+    reason = normalize_reason_code(reason_code)
+    lang_pack = "hi_hinglish" if (language or "en") in ("hi", "hinglish") else "en"
+    openers = rules["templates"]["openers"][lang_pack]
+    template = openers.get(reason, openers["CUSTOMER_NOT_REACHABLE"])
+    return template.format(awb=awb)
 
-    if reason_code == "ADDRESS_ISSUE":
-        return (
-            f"Hi! We couldn't deliver order {awb} due to an address issue. "
-            "Please share your updated address, landmark, and 6-digit pincode."
-        )
-    if reason_code == "NOT_ORDERED":
-        return f"Hi! Delivery for order {awb} was marked 'not ordered'. Did you place this order? Reply Yes or No."
-    if reason_code == "REFUSED":
-        return (
-            f"Hi! Order {awb} was marked as refused. "
-            "Would you like to reschedule delivery or confirm cancellation (RTO)?"
-        )
-    return (
-        f"Hi! We couldn't reach you for order {awb}. "
-        "Which day and slot (morning, afternoon, or evening) works best for a re-attempt?"
-    )
+
+def _classify_with_llm(reason_code: str, customer_text: str) -> dict[str, Any] | None:
+    """Optional structured-intent hook; returns None when no LLM key is configured."""
+    if not (os.getenv("OPENAI_API_KEY") or os.getenv("GEMINI_API_KEY") or os.getenv("ENABLE_LLM_CLASSIFIER") == "1"):
+        return None
+    # Wire your SDK/provider here to return {"action": ..., "slot": ..., "pincode": ...}
+    # Always fall back to None on timeout/parse error so evals remain deterministic.
+    return None
+
+
+def _rule_based_turn(canonical_reason: str, customer_text: str, redacted: str) -> tuple[str, dict[str, Any], str]:
+    rules = load_rules()
+    kw = rules["intent_keywords"]
+    tpl = rules["templates"]
+    slots = tuple(rules["slots"])
+    lower = customer_text.lower()
+    pin_match = PINCODE_RE.search(customer_text)
+
+    action = "none"
+    payload: dict[str, Any] = {}
+    reply = tpl["default_slot_prompt"]
+
+    if canonical_reason == "ADDRESS_ISSUE":
+        if pin_match:
+            action = "address_update"
+            payload = {"raw_address": redacted, "pincode": pin_match.group(1)}
+            reply = tpl["address_updated"].format(pincode=pin_match.group(1))
+        else:
+            reply = tpl["address_missing_pin"]
+    elif canonical_reason == "CUSTOMER_NOT_REACHABLE":
+        slot = next((s for s in slots if s in lower), None)
+        if slot:
+            action = "reattempt"
+            payload = {"slot": slot}
+            reply = tpl["reattempt_scheduled"].format(slot=slot)
+    elif canonical_reason == "NOT_ORDERED":
+        if any(w in lower for w in kw["rto_denied"]):
+            action = "rto"
+            payload = {"reason": "customer_denied_order"}
+            reply = tpl["rto_denied"]
+        elif any(w in lower for w in kw["confirm_yes"]):
+            reply = tpl["confirm_yes_slot"]
+    elif canonical_reason == "REFUSED":
+        if any(w in lower for w in kw["rto_refused"]):
+            action = "rto"
+            payload = {"reason": "customer_refused"}
+            reply = tpl["rto_refused"]
+        elif any(w in lower for w in kw["prepaid_switch"]):
+            action = "prepaid_switch"
+            payload = {"mode": "prepaid"}
+            reply = tpl["prepaid_switched"]
+        elif any(w in lower for w in (*kw["reschedule"], *slots)):
+            slot = next((s for s in slots if s in lower), slots[0])
+            action = "reattempt"
+            payload = {"slot": slot}
+            reply = tpl["rescheduled"].format(slot=slot)
+
+    if action == "none":
+        if any(w in lower for w in kw["rto_refused"]):
+            action = "rto"
+            payload = {"reason": "customer_requested_rto"}
+            reply = tpl["rto_refused"]
+        elif any(w in lower for w in kw["prepaid_switch"]):
+            action = "prepaid_switch"
+            payload = {"mode": "prepaid"}
+            reply = tpl["prepaid_switched"]
+        elif pin_match and any(w in lower for w in kw["address_hint"]):
+            action = "address_update"
+            payload = {"raw_address": redacted, "pincode": pin_match.group(1)}
+            reply = tpl["address_updated"].format(pincode=pin_match.group(1))
+        else:
+            slot = next((s for s in slots if s in lower), None)
+            if slot:
+                action = "reattempt"
+                payload = {"slot": slot}
+                reply = tpl["reattempt_scheduled"].format(slot=slot)
+
+    return action, payload, reply
 
 
 def handle_customer_turn(
@@ -70,79 +137,27 @@ def handle_customer_turn(
 ) -> dict[str, Any]:
     """Return redacted text, next reply, and a strictly allowlisted TMS action."""
     redacted = mask_pii(customer_text)
+    rules = load_rules()
 
-    # 1. Hard STOP opt-out takes priority over every branch.
     if is_opt_out(customer_text):
         return {
             "redacted_text": redacted,
             "language": language,
             "action": "opt_out",
             "payload": {},
-            "reply": "You have been opted out of further messages for this shipment. Thank you.",
+            "reply": enforce_safe_reply(rules["templates"]["opt_out"]),
         }
 
+    canonical_reason = normalize_reason_code(reason_code)
     detected_lang = detect_language(customer_text, default=language)
-    lower = customer_text.lower()
 
-    # 2. Branch logic with strict allowlist.
-    action = "none"
-    payload: dict[str, Any] = {}
-    reply = "Thanks for your message. Could you confirm your preferred delivery slot (morning, afternoon, or evening)?"
-
-    if reason_code == "ADDRESS_ISSUE":
-        pin_match = PINCODE_RE.search(customer_text)
-        if pin_match:
-            action = "address_update"
-            payload = {"raw_address": redacted, "pincode": pin_match.group(1)}
-            reply = (
-                f"Got it — I'll check serviceability for pincode {pin_match.group(1)} "
-                "and update your delivery address."
-            )
-        else:
-            reply = (
-                "Please include your 6-digit pincode along with your updated address "
-                "so we can verify serviceability."
-            )
-
-    elif reason_code == "CUSTOMER_NOT_REACHABLE":
-        for slot in SLOT_WORDS:
-            if slot in lower:
-                action = "reattempt"
-                payload = {"slot": slot}
-                reply = f"Great! I'll schedule a delivery re-attempt for the {slot} slot."
-                break
-
-    elif reason_code == "NOT_ORDERED":
-        if any(w in lower for w in ("no", "nahi", "didn't", "did not", "fake", "not mine")):
-            action = "rto"
-            payload = {"reason": "customer_denied_order"}
-            reply = "Understood. I've marked this shipment for return (RTO). No further attempts will be made."
-        elif any(w in lower for w in ("yes", "haan", "mine", "ordered")):
-            reply = "Thanks for confirming! Which slot (morning, afternoon, or evening) works best for redelivery?"
-
-    elif reason_code == "REFUSED":
-        if any(w in lower for w in ("cancel", "rto", "don't want", "dont want", "nahi chahiye")):
-            action = "rto"
-            payload = {"reason": "customer_refused"}
-            reply = "Understood. I've confirmed cancellation (RTO) for this order. Thank you for letting us know."
-        elif any(w in lower for w in ("prepaid", "online", "upi")):
-            action = "prepaid_switch"
-            payload = {"mode": "prepaid"}
-            reply = "Sure — I've recorded your request to switch this order to prepaid."
-        elif any(w in lower for w in ("reschedule", "try again", *SLOT_WORDS)):
-            slot = next((s for s in SLOT_WORDS if s in lower), "morning")
-            action = "reattempt"
-            payload = {"slot": slot}
-            reply = f"Got it — I'll reschedule your delivery for the {slot} slot."
-
-    # 3. Fallback for dirty/non-enum TMS reason codes when an explicit slot is given.
-    if action == "none" and reason_code not in {"ADDRESS_ISSUE", "NOT_ORDERED", "REFUSED"}:
-        for slot in SLOT_WORDS:
-            if slot in lower:
-                action = "reattempt"
-                payload = {"slot": slot}
-                reply = f"Great! I'll schedule a delivery re-attempt for the {slot} slot."
-                break
+    llm_result = _classify_with_llm(canonical_reason, customer_text)
+    if llm_result and llm_result.get("action") in ALLOWED_ACTIONS:
+        action = llm_result["action"]
+        payload = llm_result.get("payload") or {}
+        reply = llm_result.get("reply") or rules["templates"]["default_slot_prompt"]
+    else:
+        action, payload, reply = _rule_based_turn(canonical_reason, customer_text, redacted)
 
     assert action in ALLOWED_ACTIONS, f"Disallowed action: {action}"
     return {

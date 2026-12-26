@@ -1,0 +1,50 @@
+{
+  "canonical_reasons": [
+    "ADDRESS_ISSUE",
+    "CUSTOMER_NOT_REACHABLE",
+    "NOT_ORDERED",
+    "REFUSED"
+  ],
+  "reason_aliases": {
+    "ADDRESS_ISSUE": ["address", "pincode", "pin ", "landmark"],
+    "NOT_ORDERED": ["not_ordered", "not ordered", "fake", "unordered"],
+    "REFUSED": ["refused", "rto", "cancel", "reject"],
+    "CUSTOMER_NOT_REACHABLE": ["reachable", "scheduled", "reattempt", "slot"]
+  },
+  "slots": ["morning", "afternoon", "evening"],
+  "hinglish_markers": ["nahi", "kal", "aaj", "mera", "bhai", "bhej", "karo", "haan", "theek"],
+  "intent_keywords": {
+    "rto_denied": ["no", "nahi", "didn't", "did not", "fake", "not mine"],
+    "confirm_yes": ["yes", "haan", "mine", "ordered"],
+    "rto_refused": ["cancel", "rto", "don't want", "dont want", "nahi chahiye"],
+    "prepaid_switch": ["prepaid", "online", "upi"],
+    "reschedule": ["reschedule", "try again"],
+    "address_hint": ["address", "flat", "road", "nagar", "lane", "sector", "near"]
+  },
+  "templates": {
+    "default_slot_prompt": "Thanks for your message. Could you confirm your preferred delivery slot (morning, afternoon, or evening)?",
+    "opt_out": "You have been opted out of further messages for this shipment. Thank you.",
+    "address_missing_pin": "Please include your 6-digit pincode along with your updated address so we can verify serviceability.",
+    "address_updated": "Got it — I'll check serviceability for pincode {pincode} and update your delivery address.",
+    "reattempt_scheduled": "Great! I'll schedule a delivery re-attempt for the {slot} slot.",
+    "rto_denied": "Understood. I've marked this shipment for return (RTO). No further attempts will be made.",
+    "confirm_yes_slot": "Thanks for confirming! Which slot (morning, afternoon, or evening) works best for redelivery?",
+    "rto_refused": "Understood. I've confirmed cancellation (RTO) for this order. Thank you for letting us know.",
+    "prepaid_switched": "Sure — I've recorded your request to switch this order to prepaid.",
+    "rescheduled": "Got it — I'll reschedule your delivery for the {slot} slot.",
+    "openers": {
+      "en": {
+        "ADDRESS_ISSUE": "Hi! We couldn't deliver order {awb} due to an address issue. Please share your updated address, landmark, and 6-digit pincode.",
+        "NOT_ORDERED": "Hi! Delivery for order {awb} was marked 'not ordered'. Did you place this order? Reply Yes or No.",
+        "REFUSED": "Hi! Order {awb} was marked as refused. Would you like to reschedule delivery or confirm cancellation (RTO)?",
+        "CUSTOMER_NOT_REACHABLE": "Hi! We couldn't reach you for order {awb}. Which day and slot (morning, afternoon, or evening) works best for a re-attempt?"
+      },
+      "hi_hinglish": {
+        "ADDRESS_ISSUE": "Namaste! Aapka order {awb} deliver nahi ho paya kyunki address clear nahi tha. Kripya apna sahi address aur 6-digit pincode bhej dein.",
+        "NOT_ORDERED": "Namaste! Aapka order {awb} delivery ke liye aaya tha, par report mein 'not ordered' hai. Kya aapne yeh order place kiya tha? (Haan / Nahi)",
+        "REFUSED": "Namaste! Aapka order {awb} refuse mark hua hai. Kya aap ise dubara deliver karwana chahte hain ya cancel (RTO) kar dein?",
+        "CUSTOMER_NOT_REACHABLE": "Namaste! Aapka order {awb} deliver nahi ho paya kyunki phone unreachable tha. Delivery ke liye kaunsa din aur slot (morning/afternoon/evening) theek rahega?"
+      }
+    }
+  }
+}

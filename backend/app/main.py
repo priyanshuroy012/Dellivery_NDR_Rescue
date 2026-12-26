@@ -15,6 +15,10 @@ from pydantic import BaseModel
 from app.orchestrator import build_opener, handle_customer_turn
 from app.safety import mask_pii
 from app.tms_client import RateLimiter, TMSClient
+from fastapi.responses import RedirectResponse
+from app.orchestrator import normalize_reason_code
+
+
 
 load_dotenv()
 
@@ -101,6 +105,10 @@ class ReminderCreateRequest(BaseModel):
     scheduled_for_ist: str | None = None
     message: str | None = None
 
+@app.get("/", include_in_schema=False)
+@app.head("/", include_in_schema=False)
+async def root() -> RedirectResponse:
+    return RedirectResponse(url="/ops/", status_code=307)
 
 @app.get("/health")
 async def health() -> dict[str, str]:
