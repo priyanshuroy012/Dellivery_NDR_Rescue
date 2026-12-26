@@ -8,17 +8,13 @@ from zoneinfo import ZoneInfo
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from app.orchestrator import build_opener, handle_customer_turn
+from app.orchestrator import build_opener, handle_customer_turn, normalize_reason_code
 from app.safety import mask_pii
 from app.tms_client import RateLimiter, TMSClient
-from fastapi.responses import RedirectResponse
-from app.orchestrator import normalize_reason_code
-
-
 
 load_dotenv()
 
@@ -46,6 +42,11 @@ REMINDERS: dict[str, dict[str, Any]] = {}
 
 def _now_utc() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _parse_iso_aware(value: str, fallback_tz: ZoneInfo = IST) -> datetime:
+    dt = datetime.fromisoformat(value)
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=fallback_tz)
 
 
 def next_valid_reattempt_date_ist() -> str:
@@ -105,10 +106,12 @@ class ReminderCreateRequest(BaseModel):
     scheduled_for_ist: str | None = None
     message: str | None = None
 
+
 @app.get("/", include_in_schema=False)
 @app.head("/", include_in_schema=False)
 async def root() -> RedirectResponse:
     return RedirectResponse(url="/ops/", status_code=307)
+
 
 @app.get("/health")
 async def health() -> dict[str, str]:
@@ -130,28 +133,31 @@ async def start_eval_conversation(body: EvalStartRequest) -> dict[str, Any]:
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Failed to read shipment {awb} from TMS: {exc}")
 
-    reason_code = shipment.get("reason_code")
+    raw_reason_code = shipment.get("reason_code")
     language = shipment.get("language") or "en"
-    if not reason_code:
+    if not raw_reason_code:
         timeline = shipment.get("timeline") or []
         if timeline:
-            reason_code = timeline[-1].get("detail")
-    if not reason_code:
+            raw_reason_code = timeline[-1].get("detail")
+    if not raw_reason_code:
         ndrs = await tms_client.list_ndr(api_key, status="open", awb=awb)
         if ndrs:
-            reason_code = ndrs[0].get("reason_code")
+            raw_reason_code = ndrs[0].get("reason_code")
             language = ndrs[0].get("language") or language
-    reason_code = reason_code or "CUSTOMER_NOT_REACHABLE"
+
+    raw_reason_code = raw_reason_code or "CUSTOMER_NOT_REACHABLE"
+    normalized_reason = normalize_reason_code(raw_reason_code)
 
     conv_id = str(uuid.uuid4())
-    opener = build_opener(awb, reason_code, language=language)
+    opener = build_opener(awb, normalized_reason, language=language)
     now = _now_utc()
 
     CONVERSATIONS[conv_id] = {
         "conversation_id": conv_id,
         "awb": awb,
         "tms_api_key": api_key,
-        "reason_code": reason_code,
+        "raw_reason_code": raw_reason_code,
+        "reason_code": normalized_reason,
         "language": language,
         "status": "open",
         "rescued": False,
@@ -356,8 +362,8 @@ async def ops_metrics() -> dict[str, Any]:
     durations: list[float] = []
     for c in convs:
         if c.get("resolved_at") and c.get("created_at"):
-            start = datetime.fromisoformat(c["created_at"])
-            end = datetime.fromisoformat(c["resolved_at"])
+            start = _parse_iso_aware(c["created_at"], timezone.utc)
+            end = _parse_iso_aware(c["resolved_at"], timezone.utc)
             durations.append(max(0.0, (end - start).total_seconds()))
 
     avg_ttr = round(sum(durations) / len(durations), 2) if durations else 0.0
@@ -385,9 +391,7 @@ async def create_reminder(body: ReminderCreateRequest) -> dict[str, Any]:
             raise HTTPException(status_code=409, detail="Cannot schedule reminder for opted-out shipment")
 
     if body.scheduled_for_ist:
-        scheduled_dt = datetime.fromisoformat(body.scheduled_for_ist)
-        if scheduled_dt.tzinfo is None:
-            scheduled_dt = scheduled_dt.replace(tzinfo=IST)
+        scheduled_dt = _parse_iso_aware(body.scheduled_for_ist, IST)
     else:
         scheduled_dt = datetime.now(IST) + timedelta(hours=4)
 
@@ -431,7 +435,7 @@ async def dispatch_due_reminders() -> dict[str, Any]:
     for r in REMINDERS.values():
         if r["status"] != "scheduled":
             continue
-        due_at = datetime.fromisoformat(r["scheduled_for_ist"])
+        due_at = _parse_iso_aware(r["scheduled_for_ist"], IST)
         if due_at <= now_ist:
             conv = CONVERSATIONS.get(r["conversation_id"]) if r.get("conversation_id") else None
             if conv and conv.get("opted_out"):
